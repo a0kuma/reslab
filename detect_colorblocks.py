@@ -621,10 +621,129 @@ def rotate_crop_column(image, mask, out_root, tag):
     return best_roi, {'rot_deg': best_rot, 'colors_per_block': best_score}
 
 
+def find_band_boundaries(image, n_bands=6, debug=False):
+    """
+    Find the boundaries between color bands using edge detection.
+    
+    Args:
+        image: BGR image (should be oriented with bands running horizontally)
+        n_bands: Expected number of bands
+        debug: If True, return debug info
+    
+    Returns:
+        List of y-coordinates for band boundaries (n_bands + 1 values)
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    
+    # Use Sobel to detect horizontal edges (transitions between bands)
+    sobel_y = np.abs(cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=5))
+    
+    # Project horizontally to get 1D edge profile along y-axis
+    edge_profile = np.mean(sobel_y, axis=1)
+    
+    # Smooth the profile
+    from scipy.ndimage import gaussian_filter1d
+    edge_profile_smooth = gaussian_filter1d(edge_profile, sigma=h/50)
+    
+    # Find peaks (band boundaries)
+    from scipy.signal import find_peaks
+    
+    # Peaks should be at least h/(n_bands*2) apart
+    min_distance = h // (n_bands * 2)
+    peaks, properties = find_peaks(edge_profile_smooth, 
+                                   distance=min_distance,
+                                   prominence=np.max(edge_profile_smooth) * 0.1)
+    
+    # We need n_bands - 1 internal boundaries
+    # Sort peaks by prominence and take the top ones
+    if len(peaks) > n_bands - 1:
+        prominences = properties['prominences']
+        top_indices = np.argsort(prominences)[-(n_bands-1):]
+        peaks = np.sort(peaks[top_indices])
+    
+    # Add start and end boundaries
+    boundaries = [0] + list(peaks) + [h]
+    
+    # If we don't have enough boundaries, fall back to equal division
+    if len(boundaries) < n_bands + 1:
+        boundaries = [int(i * h / n_bands) for i in range(n_bands + 1)]
+    
+    return boundaries
+
+
+def extract_pure_color(image, y1, y2, margin_ratio=0.15):
+    """
+    Extract the pure color from a band region by masking out background.
+    
+    Args:
+        image: BGR image
+        y1, y2: Vertical bounds of the band
+        margin_ratio: How much to trim from top/bottom of band (0.15 = 15%)
+    
+    Returns:
+        Cropped image containing mostly pure color
+    """
+    h, w = image.shape[:2]
+    band_h = y2 - y1
+    
+    # Trim top/bottom margins to avoid band transition regions
+    trim = int(band_h * margin_ratio)
+    y1_trim = y1 + trim
+    y2_trim = y2 - trim
+    
+    if y2_trim <= y1_trim:
+        y1_trim = y1
+        y2_trim = y2
+    
+    band = image[y1_trim:y2_trim, :, :].copy()
+    
+    # Convert to LAB and find the dominant non-background color
+    lab = cv2.cvtColor(band, cv2.COLOR_BGR2LAB)
+    L = lab[:, :, 0]
+    
+    # Create mask: exclude very dark (background) and very bright (paper) pixels
+    # L channel in OpenCV LAB is 0-255
+    dark_thresh = 40   # Exclude very dark pixels (black background)
+    bright_thresh = 230  # Exclude very bright pixels (paper)
+    
+    mask = (L > dark_thresh) & (L < bright_thresh)
+    
+    # Also exclude edges horizontally (paper edges)
+    h_band, w_band = band.shape[:2]
+    x_margin = int(w_band * 0.15)
+    mask[:, :x_margin] = False
+    mask[:, -x_margin:] = False
+    
+    # Find the bounding box of valid pixels
+    if np.sum(mask) > 100:
+        rows = np.any(mask, axis=1)
+        cols = np.any(mask, axis=0)
+        
+        if np.any(rows) and np.any(cols):
+            y_min, y_max = np.where(rows)[0][[0, -1]]
+            x_min, x_max = np.where(cols)[0][[0, -1]]
+            
+            # Crop to bounding box
+            band = band[y_min:y_max+1, x_min:x_max+1, :]
+            mask = mask[y_min:y_max+1, x_min:x_max+1]
+            
+            # Replace masked-out pixels (background) with the median color of valid pixels
+            valid_pixels = band[mask]
+            if len(valid_pixels) > 0:
+                median_color = np.median(valid_pixels, axis=0).astype(np.uint8)
+                band[~mask] = median_color
+            
+            return band
+    
+    return band
+
+
 def split_and_save(image, n, out_dir, center_crop_ratio=0.5):
     """
     Split image into n blocks along the band direction, crop center, and save.
     Automatically detects if bands run horizontally or vertically.
+    Uses edge detection to find actual band boundaries for cleaner splits.
     
     Args:
         image: Input image
@@ -648,7 +767,14 @@ def split_and_save(image, n, out_dir, center_crop_ratio=0.5):
         print(f"    -> Rotated 90° (edge_ratio={edge_ratio:.2f}, bands were horizontal)")
     
     h, w = image.shape[:2]
-    block_h = h // n
+    
+    # Find band boundaries using edge detection
+    try:
+        boundaries = find_band_boundaries(image, n_bands=n)
+        print(f"    -> Detected band boundaries: {boundaries}")
+    except Exception as e:
+        print(f"    -> Edge detection failed ({e}), using equal division")
+        boundaries = [int(i * h / n) for i in range(n + 1)]
     
     # Calculate horizontal crop margins
     margin = int(w * (1 - center_crop_ratio) / 2)
@@ -656,11 +782,16 @@ def split_and_save(image, n, out_dir, center_crop_ratio=0.5):
     x2 = w - margin
     
     for i in range(n):
-        y1 = i * block_h
-        y2 = h if i == n - 1 else (i + 1) * block_h
-        # Crop center horizontally to remove white paper edges
+        y1 = boundaries[i]
+        y2 = boundaries[i + 1] if i + 1 < len(boundaries) else h
+        
+        # Extract the band with center crop
         block = image[y1:y2, x1:x2, :]
-        cv2.imwrite(os.path.join(out_dir, f"block_{i+1:02d}.png"), block)
+        
+        # Try to extract pure color by removing background
+        pure_block = extract_pure_color(image[:, x1:x2, :], y1, y2)
+        
+        cv2.imwrite(os.path.join(out_dir, f"block_{i+1:02d}.png"), pure_block)
 
 
 def save_blocks_montage(dir_path, out_png):
@@ -806,8 +937,8 @@ def detect_colorblocks(img_path, out_root="debug_v5_py"):
     print(f"Right rotation deg={right_info['rot_deg']:.3f}")
     
     # 5) Split into 6 blocks
-    split_and_save(left_roi, 6, left_dir)
-    split_and_save(right_roi, 6, right_dir)
+    split_and_save(left_roi, 6, left_dir, center_crop_ratio=0.6)
+    split_and_save(right_roi, 6, right_dir, center_crop_ratio=0.6)
     
     save_blocks_montage(left_dir, os.path.join(out_root, "12_left_blocks_montage.png"))
     save_blocks_montage(right_dir, os.path.join(out_root, "13_right_blocks_montage.png"))
