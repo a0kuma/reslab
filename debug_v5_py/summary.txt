@@ -1,14 +1,14 @@
-Image: data\0012 (2).jpg
-Background Lab: [181.00, 128.00, 129.00]
-Otsu t=0.3725, used t=0.3725
-pL=458, pR=916, splitX=604
-Left pixels=169250, Right pixels=246197
+Image: data\0001 (2).jpg
+Background Lab: [183.00, 127.00, 128.00]
+Otsu t=0.4000, used t=0.4000
+pL=673, pR=914, splitX=673
+Left pixels=188229, Right pixels=236777
 
 === Pre-processing ===
 Sharpening: strength=1.5, sigma=3.0, luminance_only=True
 Left keystone: applied=True, angle=0.00¢X
-Right keystone: applied=True, angle=20.89¢X
+Right keystone: applied=True, angle=0.20¢X
 
 === Rotation ===
-Left rotation deg=90.000
-Right rotation deg=30.000
+Left rotation deg=79.000
+Right rotation deg=45.000
