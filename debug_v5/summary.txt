@@ -1,7 +1,0 @@
-Image: 0012 (2).jpg
-Background Lab: [71.07, -0.38, 1.19]
-Otsu t=0.4157, used t=0.4157
-pL=457, pR=852, splitX=602
-Left pixels=219508, Right pixels=288912
-Left rotation deg=-2.228
-Right rotation deg=-179.868
