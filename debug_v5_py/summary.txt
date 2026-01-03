@@ -3,5 +3,5 @@ Background Lab: [181.00, 128.00, 129.00]
 Otsu t=0.3725, used t=0.3725
 pL=458, pR=916, splitX=604
 Left pixels=169250, Right pixels=246197
-Left rotation deg=-102.940
-Right rotation deg=90.000
+Left rotation deg=2.060
+Right rotation deg=-0.113

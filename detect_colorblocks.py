@@ -279,34 +279,60 @@ def count_dominant_colors(image, max_k=5):
 
 def evaluate_roi_blocks(roi, n_blocks=6, center_crop_ratio=0.5):
     """
-    Evaluate how many dominant colors each block has (cropping center only).
-    Lower average = better (each block should have ~1 color: just the band)
+    Evaluate block quality using edge detection.
+    A properly separated block should have NO internal horizontal edges.
+    Automatically rotates ROI 90° if bands run horizontally.
     
     Returns:
-        Average number of dominant colors per block (ideal = 1.0)
+        Average edge density per block (ideal = ~6 based on right block 3)
     """
     if roi is None or roi.shape[0] < n_blocks or roi.shape[1] < 5:
         return 999  # Invalid ROI
     
+    # First detect band direction using overall edge comparison
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    sobel_x = np.abs(cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3))
+    sobel_y = np.abs(cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3))
+    
+    # If horizontal edges dominate (sobel_y > sobel_x), bands run horizontally
+    # In this case, rotate 90° so they run vertically for proper splitting
+    edge_ratio = np.mean(sobel_y) / (np.mean(sobel_x) + 1e-8)
+    
+    if edge_ratio > 1.3:  # Bands run horizontally, rotate to make vertical
+        roi = cv2.rotate(roi, cv2.ROTATE_90_CLOCKWISE)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        # Recalculate sobel_y for the rotated image
+        sobel_y = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+        edges = np.abs(sobel_y)
+    else:
+        edges = sobel_y
+    
     h, w = roi.shape[:2]
     block_h = h // n_blocks
     
-    # Calculate horizontal crop margins (same as split_and_save)
+    # Calculate horizontal crop margins
     margin = int(w * (1 - center_crop_ratio) / 2)
     x1 = max(margin, 0)
     x2 = min(w - margin, w)
     
-    total_colors = 0
+    total_edge_score = 0
     for i in range(n_blocks):
         y1 = i * block_h
         y2 = h if i == n_blocks - 1 else (i + 1) * block_h
+        
         # Crop center horizontally
-        block = roi[y1:y2, x1:x2, :]
-        if block.size > 0:
-            n_colors = count_dominant_colors(block, max_k=5)
-            total_colors += n_colors
+        block_edges = edges[y1:y2, x1:x2]
+        
+        if block_edges.size > 0:
+            # Measure edge density: exclude top/bottom 10% of each block
+            inner_h = block_edges.shape[0]
+            trim = max(1, int(inner_h * 0.1))
+            inner_edges = block_edges[trim:-trim, :] if inner_h > 2 * trim else block_edges
+            
+            edge_score = np.mean(inner_edges)
+            total_edge_score += edge_score
     
-    return total_colors / n_blocks
+    return total_edge_score / n_blocks
 
 
 def rotate_crop_column(image, mask, out_root, tag):
@@ -328,21 +354,27 @@ def rotate_crop_column(image, mask, out_root, tag):
     if np.sum(mask) == 0:
         return np.zeros((10, 10, 3), dtype=np.uint8), {'rot_deg': 0}
     
-    # Find rotation angles using both methods
+    # Get base rotation estimates
     radon_rot = find_rotation_angle_radon(mask)
     regionprops_rot = find_rotation_angle_regionprops(mask)
     
-    # Try multiple rotations and pick the one with fewest colors per block
-    # Include both methods and their 90° variants
-    rotations_to_try = [
-        (radon_rot, "radon"),
-        (radon_rot + 90, "radon+90"),
-        (regionprops_rot, "regionprops"),
-        (regionprops_rot + 90, "regionprops+90"),
-    ]
+    # Try a fine grid of rotations around both estimates
+    # and also a full sweep every 15 degrees
+    angles_to_try = set()
+    
+    # Add rotations from both methods with small offsets
+    for base in [radon_rot, regionprops_rot]:
+        for offset in [-15, 0, 15, 90, 75, 105]:
+            angles_to_try.add(base + offset)
+    
+    # Also try a full sweep every 15 degrees
+    for angle in range(-90, 91, 15):
+        angles_to_try.add(angle)
+    
+    rotations_to_try = [(angle, f"grid_{angle:.0f}") for angle in sorted(angles_to_try)]
     
     best_roi = None
-    best_score = 999
+    best_score = float('inf')
     best_rot = 0
     best_method = ""
     
@@ -428,15 +460,29 @@ def rotate_crop_column(image, mask, out_root, tag):
 
 def split_and_save(image, n, out_dir, center_crop_ratio=0.5):
     """
-    Split image into n horizontal blocks, crop center horizontally, and save.
+    Split image into n blocks along the band direction, crop center, and save.
+    Automatically detects if bands run horizontally or vertically.
     
     Args:
-        image: Input image (should be portrait orientation)
+        image: Input image
         n: Number of blocks to split into
         out_dir: Output directory
         center_crop_ratio: Ratio of center to keep (0.5 = keep center 50%)
     """
     mkdir_if_needed(out_dir)
+    
+    # Detect band direction using edge analysis
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    sobel_x = np.abs(cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3))
+    sobel_y = np.abs(cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3))
+    
+    # If more horizontal edges (sobel_y), bands run horizontally -> rotate 90°
+    # So we split perpendicular to bands
+    edge_ratio = np.mean(sobel_y) / (np.mean(sobel_x) + 1e-8)
+    
+    if edge_ratio > 1.5:  # Bands run horizontally, rotate to make them vertical
+        image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+        print(f"    -> Rotated 90° (edge_ratio={edge_ratio:.2f}, bands were horizontal)")
     
     h, w = image.shape[:2]
     block_h = h // n
