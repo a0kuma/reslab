@@ -20,6 +20,169 @@ def mkdir_if_needed(path):
     os.makedirs(path, exist_ok=True)
 
 
+def sharpen_image(image, strength=1.5, sigma=3.0, luminance_only=True):
+    """
+    Sharpen image using unsharp masking.
+    
+    Args:
+        image: BGR image
+        strength: Sharpening strength (1.0 = moderate, 2.0 = strong)
+        sigma: Gaussian blur sigma for unsharp mask
+        luminance_only: If True, sharpen only luminance channel (preserves colors)
+    
+    Returns:
+        Sharpened image
+    """
+    if luminance_only:
+        # Convert to LAB and sharpen only L channel to preserve colors
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        L, A, B = cv2.split(lab)
+        
+        # Sharpen L channel
+        L_float = L.astype(np.float32)
+        blurred = cv2.GaussianBlur(L_float, (0, 0), sigma)
+        L_sharp = cv2.addWeighted(L_float, 1 + strength, blurred, -strength, 0)
+        L_sharp = np.clip(L_sharp, 0, 255).astype(np.uint8)
+        
+        # Merge and convert back
+        lab_sharp = cv2.merge([L_sharp, A, B])
+        sharpened = cv2.cvtColor(lab_sharp, cv2.COLOR_LAB2BGR)
+    else:
+        # Sharpen all channels
+        blurred = cv2.GaussianBlur(image, (0, 0), sigma)
+        sharpened = cv2.addWeighted(image, 1 + strength, blurred, -strength, 0)
+    
+    return sharpened
+
+
+def keystone_correct(image, mask, out_root=None, tag="", margin_ratio=0.05):
+    """
+    Apply keystone (perspective) correction to straighten a tilted column.
+    Uses the mask contour to find 4 corners and warp to a rectangle.
+    
+    Args:
+        image: BGR image
+        mask: Binary mask of the column
+        out_root: Optional output directory for debug images
+        tag: Tag for debug filenames
+        margin_ratio: Extra margin around the corrected region (0.05 = 5%)
+    
+    Returns:
+        Corrected image, corrected mask, transform info dict
+    """
+    # Find contours of the mask
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return image, mask, {'applied': False, 'reason': 'no contours'}
+    
+    # Get the largest contour
+    largest = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(largest)
+    
+    # Skip if contour is too small
+    if area < 1000:
+        return image, mask, {'applied': False, 'reason': 'contour too small'}
+    
+    # Get convex hull for more robust corner detection
+    hull = cv2.convexHull(largest)
+    
+    # Approximate to polygon and find 4 corners
+    epsilon = 0.02 * cv2.arcLength(hull, True)
+    approx = cv2.approxPolyDP(hull, epsilon, True)
+    
+    # If we don't get exactly 4 points, use minAreaRect instead
+    if len(approx) == 4:
+        # Use approximated corners
+        corners = approx.reshape(4, 2)
+    else:
+        # Fall back to minimum area rectangle
+        rect = cv2.minAreaRect(largest)
+        corners = cv2.boxPoints(rect)
+    
+    corners = np.array(corners, dtype=np.float32)
+    
+    # Sort corners: top-left, top-right, bottom-right, bottom-left
+    # Calculate centroid
+    centroid = np.mean(corners, axis=0)
+    
+    # Sort by angle from centroid
+    angles = np.arctan2(corners[:, 1] - centroid[1], corners[:, 0] - centroid[0])
+    sorted_indices = np.argsort(angles)
+    corners = corners[sorted_indices]
+    
+    # Reorder to: top-left, top-right, bottom-right, bottom-left
+    # Find top-left (minimum x+y)
+    sums = corners[:, 0] + corners[:, 1]
+    tl_idx = np.argmin(sums)
+    corners = np.roll(corners, -tl_idx, axis=0)
+    
+    src_pts = corners.astype(np.float32)
+    
+    # Calculate target rectangle dimensions
+    width_top = np.linalg.norm(src_pts[0] - src_pts[1])
+    width_bottom = np.linalg.norm(src_pts[3] - src_pts[2])
+    height_left = np.linalg.norm(src_pts[0] - src_pts[3])
+    height_right = np.linalg.norm(src_pts[1] - src_pts[2])
+    
+    width = int(max(width_top, width_bottom))
+    height = int(max(height_left, height_right))
+    
+    # Calculate keystone angle (perspective distortion)
+    keystone_angle = abs(width_top - width_bottom) / max(width_top, width_bottom) * 90
+    
+    # Ensure portrait orientation (height > width)
+    swapped = False
+    if width > height:
+        width, height = height, width
+        swapped = True
+        # Rotate source points by 90 degrees
+        src_pts = np.array([src_pts[1], src_pts[2], src_pts[3], src_pts[0]], dtype=np.float32)
+    
+    # Add margin
+    margin_w = int(width * margin_ratio)
+    margin_h = int(height * margin_ratio)
+    
+    # Target rectangle corners (with margin)
+    dst_pts = np.array([
+        [margin_w, margin_h],
+        [width - 1 + margin_w, margin_h],
+        [width - 1 + margin_w, height - 1 + margin_h],
+        [margin_w, height - 1 + margin_h]
+    ], dtype=np.float32)
+    
+    out_width = width + 2 * margin_w
+    out_height = height + 2 * margin_h
+    
+    # Compute perspective transform
+    M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    
+    # Apply to image and mask
+    corrected_img = cv2.warpPerspective(image, M, (out_width, out_height))
+    corrected_mask = cv2.warpPerspective(mask.astype(np.uint8), M, (out_width, out_height))
+    
+    info = {
+        'applied': True,
+        'keystone_angle': keystone_angle,
+        'swapped_orientation': swapped,
+        'output_size': (out_width, out_height),
+        'transform_matrix': M
+    }
+    
+    # Save debug if requested
+    if out_root:
+        debug_img = image.copy()
+        box = np.intp(src_pts)
+        cv2.drawContours(debug_img, [box], 0, (0, 255, 0), 2)
+        for i, pt in enumerate(src_pts):
+            cv2.circle(debug_img, tuple(pt.astype(int)), 5, (0, 0, 255), -1)
+            cv2.putText(debug_img, str(i), tuple(pt.astype(int)), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.imwrite(os.path.join(out_root, f"08_{tag}_keystone_corners.png"), debug_img)
+        cv2.imwrite(os.path.join(out_root, f"08_{tag}_keystone_corrected.png"), corrected_img)
+    
+    return corrected_img, corrected_mask, info
+
+
 def foreground_mask(image, band=25, min_thresh=0.08):
     """
     Create foreground mask using Lab color distance from border background.
@@ -606,9 +769,35 @@ def detect_colorblocks(img_path, out_root="debug_v5_py"):
     cv2.drawContours(overlay, contours_right, -1, (0, 255, 255), 2)
     cv2.imwrite(os.path.join(out_root, "08_columns_overlay.png"), overlay)
     
-    # 4) Rotate and crop using Radon transform
-    left_roi, left_info = rotate_crop_column(image, mask_left, out_root, "left")
-    right_roi, right_info = rotate_crop_column(image, mask_right, out_root, "right")
+    # 4a) Apply image sharpening (before rotation for better edge detection)
+    print("Applying image sharpening...")
+    image_sharp = sharpen_image(image, strength=1.5, sigma=3.0, luminance_only=True)
+    cv2.imwrite(os.path.join(out_root, "08a_sharpened.png"), image_sharp)
+    
+    # 4b) Apply keystone/perspective correction to each column
+    print("Applying keystone correction...")
+    left_corrected, mask_left_corrected, left_keystone_info = keystone_correct(
+        image_sharp, mask_left, out_root, "left"
+    )
+    right_corrected, mask_right_corrected, right_keystone_info = keystone_correct(
+        image_sharp, mask_right, out_root, "right"
+    )
+    
+    if left_keystone_info['applied']:
+        print(f"  Left keystone correction: angle={left_keystone_info['keystone_angle']:.2f}°")
+    else:
+        print(f"  Left keystone skipped: {left_keystone_info.get('reason', 'unknown')}")
+        left_corrected, mask_left_corrected = image_sharp, mask_left
+    
+    if right_keystone_info['applied']:
+        print(f"  Right keystone correction: angle={right_keystone_info['keystone_angle']:.2f}°")
+    else:
+        print(f"  Right keystone skipped: {right_keystone_info.get('reason', 'unknown')}")
+        right_corrected, mask_right_corrected = image_sharp, mask_right
+    
+    # 4c) Rotate and crop using Radon transform (on corrected images)
+    left_roi, left_info = rotate_crop_column(left_corrected, mask_left_corrected, out_root, "left")
+    right_roi, right_info = rotate_crop_column(right_corrected, mask_right_corrected, out_root, "right")
     
     cv2.imwrite(os.path.join(out_root, "10_left_upright_roi.png"), left_roi)
     cv2.imwrite(os.path.join(out_root, "11_right_upright_roi.png"), right_roi)
@@ -630,6 +819,17 @@ def detect_colorblocks(img_path, out_root="debug_v5_py"):
         f.write(f"Otsu t={fg_info['t_otsu']:.4f}, used t={fg_info['t_used']:.4f}\n")
         f.write(f"pL={split_info['p_left']}, pR={split_info['p_right']}, splitX={split_x}\n")
         f.write(f"Left pixels={area_left}, Right pixels={area_right}\n")
+        f.write(f"\n=== Pre-processing ===\n")
+        f.write(f"Sharpening: strength=1.5, sigma=3.0, luminance_only=True\n")
+        f.write(f"Left keystone: applied={left_keystone_info['applied']}")
+        if left_keystone_info['applied']:
+            f.write(f", angle={left_keystone_info['keystone_angle']:.2f}°")
+        f.write(f"\n")
+        f.write(f"Right keystone: applied={right_keystone_info['applied']}")
+        if right_keystone_info['applied']:
+            f.write(f", angle={right_keystone_info['keystone_angle']:.2f}°")
+        f.write(f"\n")
+        f.write(f"\n=== Rotation ===\n")
         f.write(f"Left rotation deg={left_info['rot_deg']:.3f}\n")
         f.write(f"Right rotation deg={right_info['rot_deg']:.3f}\n")
     
